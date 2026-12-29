@@ -124,6 +124,7 @@ private:
     void _restartAllVideos();
     void _restartVideo(VideoReceiver *receiver);
     void _restartDecoding();
+    void _prepareForSourceSwitch();
     void _startReceiver(VideoReceiver *receiver);
     void _stopReceiver(VideoReceiver *receiver);
     static void _cleanupOldVideos();

@@ -38,6 +38,12 @@ GstVideoReceiver::GstVideoReceiver(QObject *parent)
     _worker->start();
     (void) connect(&_watchdogTimer, &QTimer::timeout, this, &GstVideoReceiver::_watchdog);
     _watchdogTimer.start(1000);
+
+    _sourceSwitchTimer.setSingleShot(true);
+    _sourceSwitchTimer.setInterval(kSourceSwitchMs);
+    (void) connect(&_sourceSwitchTimer, &QTimer::timeout, this, [this]() {
+        _worker->dispatch([this]() { _setDropOldFrames(true); });
+    });
 }
 
 GstVideoReceiver::~GstVideoReceiver()
@@ -163,6 +169,7 @@ void GstVideoReceiver::start(uint32_t timeout)
         }
 
         gst_bin_add_many(GST_BIN(_pipeline), _source, _tee, decoderQueue, _decoderValve, recorderQueue, _recorderValve, nullptr);
+        _decoderQueue = decoderQueue;
 
         pipelineUp = true;
 
@@ -225,6 +232,7 @@ void GstVideoReceiver::start(uint32_t timeout)
             gst_clear_object(&recorderQueue);
             gst_clear_object(&_decoderValve);
             gst_clear_object(&decoderQueue);
+            _decoderQueue = nullptr;
             gst_clear_object(&_tee);
             gst_clear_object(&_source);
         }
@@ -315,6 +323,7 @@ void GstVideoReceiver::stop()
         gst_clear_object(&_pipeline);
         _pipeline = nullptr;
 
+        _decoderQueue = nullptr;
         _recorderValve = nullptr;
         _decoderValve = nullptr;
         _tee = nullptr;
@@ -510,6 +519,42 @@ void GstVideoReceiver::restartDecoding(void *newSink)
     // Now start decoding with the fresh sink (runs in same worker dispatch,
     // so no frames are missed between shutdown and startup).
     startDecoding(newSink);
+}
+
+void GstVideoReceiver::prepareForSourceSwitch()
+{
+    // After a switch, the air unit sends a keyframe and several more frames in one burst. That is
+    // more than what we normally allow to queue up for low latency, so the keyframe would get
+    // dropped, and the new source decoded on top of the old picture until the next keyframe.
+    // Hold off dropping until the burst is through, so the latency limits are otherwise unchanged.
+    _worker->dispatch([this]() { _setDropOldFrames(false); });
+    _sourceSwitchTimer.start();
+}
+
+void GstVideoReceiver::_setDropOldFrames(bool drop)
+{
+    if (!_pipeline) {
+        return;
+    }
+
+    qCDebug(GstVideoReceiverLog) << "Drop old frames:" << drop << _uri;
+
+    if (_decoderQueue) {
+        g_object_set(_decoderQueue,
+                     "leaky", drop ? 2 : 0,              // GST_QUEUE_LEAK_DOWNSTREAM : GST_QUEUE_NO_LEAK
+                     nullptr);
+    }
+
+    // The jitterbuffer is created inside of rtspsrc
+    GstIterator *it = gst_bin_iterate_all_by_element_factory_name(GST_BIN(_pipeline), "rtpjitterbuffer");
+    if (it) {
+        (void) gst_iterator_foreach(it, [](const GValue *item, gpointer data) {
+            g_object_set(g_value_get_object(item),
+                         "drop-on-latency", GPOINTER_TO_INT(data),
+                         nullptr);
+        }, GINT_TO_POINTER(drop ? TRUE : FALSE));
+        gst_iterator_free(it);
+    }
 }
 
 void GstVideoReceiver::startRecording(const QString &videoFile, FILE_FORMAT format)

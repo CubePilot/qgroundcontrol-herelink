@@ -69,6 +69,7 @@ public slots:
     void stopDecoding() override;
     void restartDecoding(void *newSink) override;
     void suspendDecoding() override;
+    void prepareForSourceSwitch() override;
     void startRecording(const QString &videoFile, FILE_FORMAT format) override;
     void stopRecording() override;
     void takeScreenshot(const QString &imageFile) override;
@@ -95,6 +96,9 @@ private:
     void _shutdownDecodingBranch();
     void _shutdownRecordingBranch();
 
+    /// Low latency frame dropping in the RTSP jitterbuffer and the decoder queue
+    void _setDropOldFrames(bool drop);
+
     bool _needDispatch();
     void _dispatchSignal(Task emitter);
 
@@ -110,6 +114,7 @@ private:
     static GstPadProbeReturn _keyframeWatch(GstPad *pad, GstPadProbeInfo *info, gpointer user_data);
 
     GstElement *_decoder = nullptr;
+    GstElement *_decoderQueue = nullptr;
     GstElement *_decoderValve = nullptr;
     GstElement *_h264parse = nullptr;
     GstElement *_fileSink = nullptr;
@@ -125,6 +130,9 @@ private:
     GstPad *_postDecoderDropProbePad = nullptr;
     std::atomic<bool> _decodingErrorPending{false};
     bool _hasDecodedBefore = false;
+    QTimer _sourceSwitchTimer;
+
+    static constexpr int kSourceSwitchMs = 3000;
 
     static constexpr const char *_kFileMux[FILE_FORMAT_MAX + 1] = {
         "matroskamux",

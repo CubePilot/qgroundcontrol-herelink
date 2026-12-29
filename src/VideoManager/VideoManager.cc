@@ -69,6 +69,7 @@ VideoManager::VideoManager(QObject *parent)
     if (_videoStreamControl) {
         (void) connect(_videoStreamControl, &VideoStreamControl::videoNeedsReset, this, &VideoManager::_restartAllVideos);
         (void) connect(_videoStreamControl, &VideoStreamControl::decodingNeedsRestart, this, &VideoManager::_restartDecoding);
+        (void) connect(_videoStreamControl, &VideoStreamControl::cameraSwitchRequested, this, &VideoManager::_prepareForSourceSwitch);
     }
 #endif
 }
@@ -649,6 +650,13 @@ void VideoManager::_restartAllVideos()
     qCDebug(VideoManagerLog) << "Video reset requested";
     for (VideoReceiver *videoReceiver : std::as_const(_videoReceivers)) {
         _restartVideo(videoReceiver);
+    }
+}
+
+void VideoManager::_prepareForSourceSwitch()
+{
+    for (VideoReceiver *receiver : std::as_const(_videoReceivers)) {
+        receiver->prepareForSourceSwitch();
     }
 }
 

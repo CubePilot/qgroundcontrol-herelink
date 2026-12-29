@@ -35,6 +35,7 @@ signals:
     void settingInProgressChanged();
     void videoNeedsReset();
     void decodingNeedsRestart();  // Lighter-weight reset: just restart decoder/sink, keep RTSP alive
+    void cameraSwitchRequested();   // The video from the air unit is about to switch to another camera
     void currentHdmiInputChanged();
     void cameraInfoReceivedChanged();
     void currentResolutionChanged();

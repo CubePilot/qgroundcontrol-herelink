@@ -255,6 +255,8 @@ void VideoStreamControl::_switchCamera(uint32_t cameraId, bool lockUi)
 
 void VideoStreamControl::_sendSwitchRequest()
 {
+    emit cameraSwitchRequested();
+
     // The air unit handles these in order, so the info it sends back is from after the switch.
     _startVideoStreaming();
     _requestVideoStreamInfo();

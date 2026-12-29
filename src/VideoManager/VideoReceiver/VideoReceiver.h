@@ -99,6 +99,8 @@ public slots:
     virtual void stopDecoding() = 0;
     virtual void restartDecoding(void *newSink) { stopDecoding(); startDecoding(newSink); }
     virtual void suspendDecoding() { stopDecoding(); }
+    /// The sender is about to switch its video source within the running stream
+    virtual void prepareForSourceSwitch() {}
     virtual void startRecording(const QString &videoFile, FILE_FORMAT format) = 0;
     virtual void stopRecording() = 0;
     virtual void takeScreenshot(const QString &imageFile) = 0;
