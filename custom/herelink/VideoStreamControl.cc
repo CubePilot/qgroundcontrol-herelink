@@ -28,11 +28,23 @@ VideoStreamControl::VideoStreamControl()
     _currentResolution = 1;  // Default to 1080p
     _currentActiveSource = _videoSettings->herelinkActiveSource()->rawValue().toUInt();
 
+    // The active source is what the user picked, so it wins if the two saved settings disagree.
+    if (_currentActiveSource < 2 && _cameraIdSetting != _currentActiveSource) {
+        _cameraIdSetting = _currentActiveSource;
+        _videoSettings->cameraId()->setRawValue(_cameraIdSetting);
+    }
+
     connect(_videoSettings->cameraId(), &Fact::rawValueChanged, this, &VideoStreamControl::_cameraIdChanged);
     connect(_videoSettings->resolution(), &Fact::rawValueChanged, this, &VideoStreamControl::_resolutionChanged);
     connect(_videoSettings->herelinkActiveSource(), &Fact::rawValueChanged, this, &VideoStreamControl::_activeSourceChanged);
-    //connect(&_infoRequestTimer, &QTimer::timeout, this, &VideoStreamControl::_requestVideoStreamInfo);
-    //_infoRequestTimer.setInterval(1000);
+
+    _switchTimer.setSingleShot(true);
+    _switchTimer.setInterval(kSwitchRetryMs);
+    connect(&_switchTimer, &QTimer::timeout, this, &VideoStreamControl::_switchTimeout);
+
+    _resolutionSwitchTimer.setSingleShot(true);
+    _resolutionSwitchTimer.setInterval(kResolutionSwitchTimeoutMs);
+    connect(&_resolutionSwitchTimer, &QTimer::timeout, this, [this]() { _resolutionSwitchPending = false; });
 }
 
 VideoStreamControl::~VideoStreamControl()
@@ -59,8 +71,13 @@ void VideoStreamControl::_mavlinkMessageReceived(LinkInterface* link, mavlink_me
 
 void VideoStreamControl::_cameraIdChanged()
 {
-    qCDebug(VideoStreamControlLog) << "Camera ID changed to:" << _videoSettings->cameraId()->rawValue().toUInt();
-    _setCameraIdLockUi(true);
+    const uint32_t cameraId = _videoSettings->cameraId()->rawValue().toUInt();
+    qCDebug(VideoStreamControlLog) << "Camera ID changed to:" << cameraId;
+
+    // Nothing to do if we changed the setting ourselves
+    if (cameraId != _cameraIdSetting) {
+        _switchCamera(cameraId, true);
+    }
 }
 
 void VideoStreamControl::_activeSourceChanged()
@@ -76,17 +93,9 @@ void VideoStreamControl::_activeSourceChanged()
     emit currentActiveSourceChanged();
 
     if (source < 2) {
-        // HDMI 1 or HDMI 2 — drive the existing cameraId path
-        uint32_t newCameraId = source;
-        if (newCameraId != _videoSettings->cameraId()->rawValue().toUInt()) {
-            // Cascades to _cameraIdChanged → _setCameraIdLockUi which sends VIDEO_START_STREAMING
-            _videoSettings->cameraId()->setRawValue(newCameraId);
-        } else {
-            // Coming back from RTSP with the same HDMI as before — cameraId hasn't changed
-            // so _cameraIdChanged won't fire. Re-send VIDEO_START_STREAMING in case the
-            // air unit's stream stopped while we were on RTSP.
-            _startVideoStreaming();
-        }
+        // HDMI 1 or HDMI 2. Also send this if the camera ID is unchanged, e.g. when coming back
+        // from RTSP, in case the air unit's stream stopped in the meantime.
+        _switchCamera(source, true);
     } else {
         // RTSP 1 or RTSP 2 — VideoManager handles the URI swap based on herelinkActiveSource.
         qCDebug(VideoStreamControlLog) << "RTSP source selected, no MAVLink HDMI command sent";
@@ -111,6 +120,10 @@ void VideoStreamControl::_requestVideoStreamInfo()
 
 void VideoStreamControl::_handleVideoStreamInformation(mavlink_message_t& message)
 {
+    if (message.sysid != _systemId) {
+        return;
+    }
+
     mavlink_video_stream_information_t streamInfo;
     mavlink_msg_video_stream_information_decode(&message, &streamInfo);
 
@@ -124,30 +137,15 @@ void VideoStreamControl::_handleVideoStreamInformation(mavlink_message_t& messag
     // stream_id is already 0-based (0 for HDMI 1, 1 for HDMI 2)
     uint32_t cameraIdZeroBased = streamInfo.stream_id;
 
-    // Check if we need to start streaming based on state
-    bool shouldStartStreaming = false;
+    _reportedCameraId = cameraIdZeroBased;
 
     if (!_cameraInfoReceived) {
-        // Case 1: Never run before, start current stream
-        shouldStartStreaming = true;
         _cameraInfoReceived = true;
         emit cameraInfoReceivedChanged();
-        qCDebug(VideoStreamControlLog) << "First camera information received, will start streaming";
-    } else if (cameraIdZeroBased != _cameraIdSetting) {
-        // Case 2: Run before but camera changed, start new stream
-        shouldStartStreaming = true;
-        qCDebug(VideoStreamControlLog) << "Camera changed, will restart streaming";
     }
 
-    // Update current HDMI input and emit signal if it changed
-    // Note: For user-initiated HDMI switches, _currentHdmiInput is already updated
-    // in _setCameraIdLockUi and videoNeedsReset is already emitted there.
-    // This handles cases where the air unit reports a different HDMI than expected.
-    bool hdmiChanged = false;
     if (_currentHdmiInput != cameraIdZeroBased) {
-        qCDebug(VideoStreamControlLog) << "HDMI input mismatch: expected" << _currentHdmiInput << "got" << cameraIdZeroBased;
         _currentHdmiInput = cameraIdZeroBased;
-        hdmiChanged = true;
         emit currentHdmiInputChanged();
         qCDebug(VideoStreamControlLog) << "HDMI input changed to:" << (_currentHdmiInput == 0 ? "HDMI 1" : "HDMI 2");
     }
@@ -160,13 +158,11 @@ void VideoStreamControl::_handleVideoStreamInformation(mavlink_message_t& messag
         detectedResolution = 1; // 1080p
     }
 
-    bool resolutionChanged = false;
     if (_currentResolution != detectedResolution) {
         qCDebug(VideoStreamControlLog) << "Resolution changed from"
                                        << (_currentResolution == 0 ? "720p" : "1080p") << "to"
                                        << (detectedResolution == 0 ? "720p" : "1080p");
         _currentResolution = detectedResolution;
-        resolutionChanged = true;
         emit currentResolutionChanged();
 
         // Synchronize UI setting with air unit's resolution
@@ -177,50 +173,20 @@ void VideoStreamControl::_handleVideoStreamInformation(mavlink_message_t& messag
 
     // Don't restart video on HDMI or resolution changes - the GL context can get corrupted
     // during restarts, causing a loop. Let GStreamer handle stream changes dynamically.
-    if (hdmiChanged) {
-        qCDebug(VideoStreamControlLog) << "HDMI changed - NOT restarting video (GL context protection)";
-    }
-
     qCDebug(VideoStreamControlLog) << "Current HDMI input =" << _currentHdmiInput << "(" << (_currentHdmiInput == 0 ? "HDMI 1" : "HDMI 2") << ")"
                                    << "Resolution =" << (detectedResolution == 0 ? "720p" : "1080p");
 
-    // Update our camera setting to match the air unit's current camera
-    if (cameraIdZeroBased != _cameraIdSetting) {
-        qCDebug(VideoStreamControlLog) << "Air unit stream ID" << streamInfo.stream_id
-                                       << "(0-based:" << cameraIdZeroBased << ") differs from QGC setting" << _cameraIdSetting;
+    _resolutionSwitchPending = false;
+    _resolutionSwitchTimer.stop();
 
-        // Temporarily disconnect the signal to avoid triggering another change
-        disconnect(_videoSettings->cameraId(), &Fact::rawValueChanged, this, &VideoStreamControl::_cameraIdChanged);
-
-        // Update QGC's setting to match air unit (convert to 0-based)
-        _videoSettings->cameraId()->setRawValue(cameraIdZeroBased);
-        _cameraIdSetting = cameraIdZeroBased;
-
-        // Reconnect the signal
-        connect(_videoSettings->cameraId(), &Fact::rawValueChanged, this, &VideoStreamControl::_cameraIdChanged);
-
-        qCDebug(VideoStreamControlLog) << "Synchronized QGC camera setting to" << cameraIdZeroBased;
-
-        // Only restart stream if this sync represents an actual change we need to act on
-        // (not just initial sync - the stream should already be correct)
-        // Don't emit videoNeedsReset() here - it causes restart loops
-    }
-
-    // Send VIDEO_START_STREAMING to ensure the air unit is streaming.
-    // But NOT during a resolution switch - the encoder already restarted
-    // from PARAM_EXT_SET, and sending this would reset it again, killing
-    // the stream right after the new decoder connects (flicker then black).
-    if (_resolutionSwitchPending) {
-        qCDebug(VideoStreamControlLog) << "Clearing resolution switch flag, skipping VIDEO_START_STREAMING";
-        _resolutionSwitchPending = false;
+    if (cameraIdZeroBased == _cameraIdSetting) {
+        _switchDone();
+    } else if (_switchTimer.isActive()) {
+        // This can be the answer to a request from before the switch (QGCCameraManager requests this
+        // message as well). Following it would undo the switch, so wait for the confirmation instead.
+        qCDebug(VideoStreamControlLog) << "Ignoring camera" << cameraIdZeroBased << "while switching to" << _cameraIdSetting;
     } else {
-        _startVideoStreaming();
-    }
-
-    // Always unlock UI when we get camera info - the buttons will show correct state
-    if (_settingInProgress) {
-        qCDebug(VideoStreamControlLog) << "Unlocking UI after receiving camera info";
-        _setSettingInProgress(false);
+        _followAirUnitCamera(cameraIdZeroBased);
     }
 }
 
@@ -250,60 +216,92 @@ void VideoStreamControl::_handleHeartbeatInfo(LinkInterface* link, mavlink_messa
 
     _linkInterface = link;
 
-    // Start periodic video stream information requests
-    //if (!_infoRequestTimer.isActive()) {
-    //    _infoRequestTimer.start();
-    //}
+    _reportedCameraId = -1;
 
-    _requestVideoStreamInfo();
-
-    // Send VIDEO_START_STREAMING on first heartbeat / peer reset to recover
-    // from stuck states. But NOT during a resolution switch - the air unit's
-    // encoder restart changes custom_mode which looks like a "peer reset",
-    // and sending VIDEO_START_STREAMING would reset the encoder a second time,
-    // killing the stream right after the new decoder connects.
+    // The air unit starts with its default camera, so tell it which one we want.
+    // But NOT during a resolution switch - the air unit's encoder restart changes
+    // custom_mode which looks like a "peer reset", and sending VIDEO_START_STREAMING
+    // would reset the encoder a second time, killing the stream right after the new
+    // decoder connects.
     if (_resolutionSwitchPending) {
         qCDebug(VideoStreamControlLog) << "Skipping VIDEO_START_STREAMING (resolution switch in progress)";
+        _requestVideoStreamInfo();
     } else {
-        _startVideoStreaming();
+        _switchCamera(_cameraIdSetting, false);
     }
 }
 
-void VideoStreamControl::_setCameraIdLockUi(bool lockUi)
+void VideoStreamControl::_switchCamera(uint32_t cameraId, bool lockUi)
 {
-    qCDebug(VideoStreamControlLog) << "_setCameraIdLockUi called with lockUi:" << lockUi << "_linkInterface:" << (_linkInterface ? "valid" : "null");
+    qCDebug(VideoStreamControlLog) << "Switching camera from" << _reportedCameraId << "to" << cameraId;
+
+    // Update our own state first, so that the change signals below don't trigger another switch.
+    // Without a link this is sent once the air unit shows up.
+    _cameraIdSetting = cameraId;
+    _videoSettings->cameraId()->setRawValue(cameraId);
 
     if (_linkInterface == NULL) {
-        qCDebug(VideoStreamControlLog) << "No link interface available, cannot change camera ID";
+        qCDebug(VideoStreamControlLog) << "No link interface available yet";
         return;
     }
 
-    uint32_t newCameraId = _videoSettings->cameraId()->rawValue().toUInt();
+    _switchRetries = 0;
+    _sendSwitchRequest();
 
-    // Only proceed if the camera ID has actually changed
-    if (newCameraId != _cameraIdSetting /*&& _cameraCount > 1*/) {
-        qCDebug(VideoStreamControlLog) << "User changed camera ID from" << _cameraIdSetting << "to" << newCameraId;
-
-        _cameraIdSetting = newCameraId;
-        _currentHdmiInput = newCameraId;
-        emit currentHdmiInputChanged();
-
-        _startVideoStreaming();
-
-        if (lockUi) {
-            _setSettingInProgress(true);
-        }
-
-        // Don't trigger video reset - let the pipeline handle the stream change
-        // The GL context can get corrupted during restarts, causing a loop.
-        // The RTSP stream URL stays the same, so GStreamer should handle this.
-        qCDebug(VideoStreamControlLog) << "HDMI change requested - NOT restarting pipeline";
-
-        // Still request stream info to confirm the change eventually
-        QTimer::singleShot(3000, this, &VideoStreamControl::_requestVideoStreamInfo);
-    } else {
-        qCDebug(VideoStreamControlLog) << "Camera ID unchanged, no action needed";
+    if (lockUi) {
+        _setSettingInProgress(true);
     }
+}
+
+void VideoStreamControl::_sendSwitchRequest()
+{
+    // The air unit handles these in order, so the info it sends back is from after the switch.
+    _startVideoStreaming();
+    _requestVideoStreamInfo();
+    _switchTimer.start();
+}
+
+void VideoStreamControl::_switchTimeout()
+{
+    if (_switchRetries < kSwitchMaxRetries) {
+        _switchRetries++;
+        qCDebug(VideoStreamControlLog) << "Camera" << _cameraIdSetting << "not confirmed, retry" << _switchRetries;
+        _sendSwitchRequest();
+        return;
+    }
+
+    qCWarning(VideoStreamControlLog) << "Air unit did not confirm camera" << _cameraIdSetting << ", last reported:" << _reportedCameraId;
+    if (_reportedCameraId >= 0) {
+        _followAirUnitCamera(_reportedCameraId);
+    } else {
+        _switchDone();
+    }
+}
+
+void VideoStreamControl::_switchDone()
+{
+    _switchTimer.stop();
+    if (_settingInProgress) {
+        _setSettingInProgress(false);
+    }
+}
+
+void VideoStreamControl::_followAirUnitCamera(uint32_t cameraId)
+{
+    qCDebug(VideoStreamControlLog) << "Following air unit from camera" << _cameraIdSetting << "to" << cameraId;
+
+    // Keep the camera ID and the active source (used by the buttons) in sync. Our own state is
+    // updated first, so that the change signals don't trigger another switch.
+    _cameraIdSetting = cameraId;
+    _videoSettings->cameraId()->setRawValue(cameraId);
+
+    if (_currentActiveSource < 2 && _currentActiveSource != cameraId) {
+        _currentActiveSource = cameraId;
+        _videoSettings->herelinkActiveSource()->setRawValue(cameraId);
+        emit currentActiveSourceChanged();
+    }
+
+    _switchDone();
 }
 
 void VideoStreamControl::_startVideoStreaming() {
@@ -366,6 +364,7 @@ void VideoStreamControl::_resolutionChanged()
         // would call _startVideoStreaming() which resets the encoder AGAIN,
         // killing the stream right after the new decoder connects.
         _resolutionSwitchPending = true;
+        _resolutionSwitchTimer.start();
 
         // Suspend decoding and restart with fresh sink after delay.
         // This keeps RTSP alive (avoids TEARDOWN → air unit encoder restart →
