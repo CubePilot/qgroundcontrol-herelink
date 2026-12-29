@@ -77,9 +77,10 @@ JoystickAndroid::~JoystickAndroid()
 
 QMap<QString, Joystick*> JoystickAndroid::discover()
 {
+    // Only called from the JoystickManager (Qt main) thread, so no locking is needed for ret.
+    // Don't hold _mutex here: creating a JoystickAndroid takes Qt's event listener mutex, while the
+    // Android main thread holds that one when calling our event handlers, which then take _mutex.
     static QMap<QString, Joystick*> ret;
-
-    QMutexLocker lock(&_mutex);
 
     const QJniObject object = QJniObject::callStaticObjectMethod<jintArray>("android/view/InputDevice", "getDeviceIds");
     jintArray jarr = object.object<jintArray>();
