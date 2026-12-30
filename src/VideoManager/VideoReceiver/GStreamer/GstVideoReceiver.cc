@@ -26,6 +26,9 @@
 #include <QtQuick/QQuickItem>
 
 #include <gst/gst.h>
+#ifdef Q_OS_ANDROID
+#include <gst/gl/gl.h>
+#endif
 
 QGC_LOGGING_CATEGORY(GstVideoReceiverLog, "qgc.videomanager.videoreceiver.gstreamer.gstvideoreceiver")
 
@@ -1231,6 +1234,10 @@ bool GstVideoReceiver::_addVideoSink(GstPad *pad)
 {
     GstCaps *caps = gst_pad_query_caps(pad, nullptr);
 
+#ifdef Q_OS_ANDROID
+    (void) gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, _decoderTextureProbe, nullptr, nullptr);
+#endif
+
     // On restarts (_hasDecodedBefore=true), install a pad probe on the decoder's
     // src pad BEFORE linking to the video sink. The probe drops BOTH buffers AND
     // downstream events (including caps). Additionally, keep the video sink in
@@ -1759,6 +1766,28 @@ GstPadProbeReturn GstVideoReceiver::_keyframeWatch(GstPad *pad, GstPadProbeInfo 
 
     return GST_PAD_PROBE_REMOVE;
 }
+
+#ifdef Q_OS_ANDROID
+GstPadProbeReturn GstVideoReceiver::_decoderTextureProbe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data)
+{
+    Q_UNUSED(pad); Q_UNUSED(user_data)
+
+    // The Android decoder renders into one texture which is attached to a SurfaceTexture. When the
+    // decoder is closed, Android deletes that texture as part of detachFromGLContext(). GStreamer
+    // doesn't know about it, and deletes it again once the last buffer is released. By then, the
+    // next decoder might already be using the same texture id for one of its output textures, which
+    // then breaks, and the video flickers. So, tell GStreamer that it doesn't own the texture.
+    GstMemory *mem = gst_buffer_peek_memory(gst_pad_probe_info_get_buffer(info), 0);
+    if (mem && gst_is_gl_memory(mem)) {
+        GstGLMemory *glMem = reinterpret_cast<GstGLMemory*>(mem);
+        if (gst_gl_memory_get_texture_target(glMem) == GST_GL_TEXTURE_TARGET_EXTERNAL_OES) {
+            glMem->texture_wrapped = TRUE;
+        }
+    }
+
+    return GST_PAD_PROBE_OK;
+}
+#endif
 
 GstVideoWorker::GstVideoWorker(QObject *parent)
     : QThread(parent)
