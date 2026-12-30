@@ -35,6 +35,7 @@ signals:
     void settingInProgressChanged();
     void videoNeedsReset();
     void decodingNeedsRestart();  // Lighter-weight reset: just restart decoder/sink, keep RTSP alive
+    void cameraSwitchRequested();   // The video from the air unit is about to switch to another camera
     void currentHdmiInputChanged();
     void cameraInfoReceivedChanged();
     void currentResolutionChanged();
@@ -46,16 +47,20 @@ private slots:
     void _activeSourceChanged();
     void _resolutionChanged();
     void _requestVideoStreamInfo();
+    void _switchTimeout();
 
 private:
     int _systemId;
     LinkInterface *_linkInterface;
     MAVLinkProtocol *_mavlinkProtocol;
     VideoSettings *_videoSettings;
-    QTimer _infoRequestTimer;
+    QTimer _switchTimer;                // Retries until the air unit confirms the requested camera
+    QTimer _resolutionSwitchTimer;      // Expires _resolutionSwitchPending
+    int _switchRetries = 0;
+    int _reportedCameraId = -1;         // Last camera reported by the air unit, -1 if unknown
     uint32_t _cameraServiceUid;
     uint32_t _cameraCount;
-    uint32_t _cameraIdSetting;
+    uint32_t _cameraIdSetting;          // Camera we want the air unit to use
     bool _settingInProgress;
     bool _cameraInfoReceived;
     bool _resolutionSwitchPending;  // Suppress encoder resets during resolution change
@@ -65,7 +70,14 @@ private:
 
     void _handleHeartbeatInfo(LinkInterface* link, mavlink_message_t& message);
     void _handleVideoStreamInformation(mavlink_message_t& message);
-    void _setCameraIdLockUi(bool lockUi);
+    void _switchCamera(uint32_t cameraId, bool lockUi);
+    void _sendSwitchRequest();
+    void _switchDone();
+    void _followAirUnitCamera(uint32_t cameraId);
     void _startVideoStreaming();
     void _setSettingInProgress(bool inProgress);
+
+    static constexpr int kSwitchRetryMs = 3000;
+    static constexpr int kSwitchMaxRetries = 4;             // Gives up 15 s after the first request
+    static constexpr int kResolutionSwitchTimeoutMs = 10000;
 };

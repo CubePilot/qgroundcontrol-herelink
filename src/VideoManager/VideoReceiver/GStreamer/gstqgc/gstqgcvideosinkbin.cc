@@ -183,6 +183,10 @@ gst_qgc_video_sink_bin_init(GstQgcVideoSinkBin *self)
             break;
         }
 
+        // The sink is added while the pipeline is already playing. Without this, the pipeline drops
+        // back to paused until the sink has its first buffer, and the sink can get stuck in paused.
+        g_object_set(self->qmlglsink, "async", FALSE, NULL);
+
         // Create glcolorconvert element
         glcolorconvert = gst_element_factory_make("glcolorconvert", NULL);
         if (!glcolorconvert) {
