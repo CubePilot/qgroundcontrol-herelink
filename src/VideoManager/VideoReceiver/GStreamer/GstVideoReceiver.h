@@ -112,6 +112,7 @@ private:
     static GstPadProbeReturn _videoSinkProbe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data);
     static GstPadProbeReturn _eosProbe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data);
     static GstPadProbeReturn _keyframeWatch(GstPad *pad, GstPadProbeInfo *info, gpointer user_data);
+    static GstPadProbeReturn _decoderKeyframeProbe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data);
     static GstPadProbeReturn _decoderTextureProbe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data);
 
     GstElement *_decoder = nullptr;
@@ -127,10 +128,7 @@ private:
     GstVideoWorker *_worker = nullptr;
     gulong _teeProbeId = 0;
     gulong _videoSinkProbeId = 0;
-    gulong _postDecoderDropProbeId = 0;
-    GstPad *_postDecoderDropProbePad = nullptr;
     std::atomic<bool> _decodingErrorPending{false};
-    bool _hasDecodedBefore = false;
     QTimer _sourceSwitchTimer;
 
     static constexpr int kSourceSwitchMs = 3000;

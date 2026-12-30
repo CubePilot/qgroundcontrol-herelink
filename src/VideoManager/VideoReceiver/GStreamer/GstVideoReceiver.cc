@@ -1141,6 +1141,12 @@ bool GstVideoReceiver::_addDecoder(GstElement *src)
         return false;
     }
 
+    // Only start decoding at a keyframe. The resolution announced by the RTSP server can be outdated.
+    // If we start with that, the decoder needs to be reconfigured at the first keyframe, before it
+    // has output anything, and the Android decoder element then gets stuck waiting to be drained.
+    // This doesn't delay the video as frames before the first keyframe can't be decoded anyway.
+    (void) gst_pad_add_probe(srcpad, GST_PAD_PROBE_TYPE_BUFFER, _decoderKeyframeProbe, nullptr, nullptr);
+
 #if 0
     // Debug: show what caps the valve is outputting
     gchar *srcCapsStr = gst_caps_to_string(caps);
@@ -1238,46 +1244,10 @@ bool GstVideoReceiver::_addVideoSink(GstPad *pad)
     (void) gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, _decoderTextureProbe, nullptr, nullptr);
 #endif
 
-    // On restarts (_hasDecodedBefore=true), install a pad probe on the decoder's
-    // src pad BEFORE linking to the video sink. The probe drops BOTH buffers AND
-    // downstream events (including caps). Additionally, keep the video sink in
-    // NULL state during the reconfiguration window to prevent ANY GL resource
-    // allocation (even from upstream caps queries during state transitions).
-    //
-    // Without these protections, glcolorconvert creates an FBO with the initial
-    // SurfaceTexture. When OMX output port reconfiguration recreates the
-    // SurfaceTexture (~1.1s later), the FBO's texture attachment becomes invalid
-    // → GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT.
-    //
-    // After the reconfiguration window (3s), we:
-    // 1. Remove the probe → check_sticky re-forwards latest caps
-    // 2. Sync the video sink state → PLAYING → GL resources created with
-    //    the stable post-reconfiguration texture
-    //
-    // On initial startup (_hasDecodedBefore=false), the GL error doesn't occur.
-    if (_hasDecodedBefore) {
-        // pad IS the decoder's src pad (passed from _onNewDecoderPad)
-        _postDecoderDropProbePad = GST_PAD(gst_object_ref(pad));
-        _postDecoderDropProbeId = gst_pad_add_probe(
-            _postDecoderDropProbePad,
-            static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM),
-            [](GstPad *, GstPadProbeInfo *, gpointer) -> GstPadProbeReturn {
-                return GST_PAD_PROBE_DROP;
-            },
-            nullptr, nullptr);
-        qWarning() << "GstVideoReceiver: Drop probe installed BEFORE link (blocking during OMX reconfiguration)";
-    }
-
     (void) gst_object_ref(_videoSink); // gst_bin_add() will steal one reference
     (void) gst_bin_add(GST_BIN(_pipeline), _videoSink);
 
     if (!gst_element_link(_decoder, _videoSink)) {
-        // Clean up probe if link fails
-        if (_postDecoderDropProbeId != 0 && _postDecoderDropProbePad) {
-            gst_pad_remove_probe(_postDecoderDropProbePad, _postDecoderDropProbeId);
-            _postDecoderDropProbeId = 0;
-            gst_clear_object(&_postDecoderDropProbePad);
-        }
         (void) gst_bin_remove(GST_BIN(_pipeline), _videoSink);
         qCCritical(GstVideoReceiverLog) << "Unable to link decoder to video sink";
         gst_clear_caps(&caps);
@@ -1289,12 +1259,7 @@ bool GstVideoReceiver::_addVideoSink(GstPad *pad)
                  "sync", FALSE,
                  NULL);
 
-    // Only sync video sink state immediately on initial startup.
-    // On restarts, defer state sync until after reconfiguration window
-    // to prevent GL resource allocation with pre-reconfiguration texture.
-    if (!_hasDecodedBefore) {
-        (void) gst_element_sync_state_with_parent(_videoSink);
-    }
+    (void) gst_element_sync_state_with_parent(_videoSink);
 
     GST_DEBUG_BIN_TO_DOT_FILE(GST_BIN(_pipeline), GST_DEBUG_GRAPH_SHOW_ALL, "pipeline-with-videosink");
 
@@ -1313,28 +1278,6 @@ bool GstVideoReceiver::_addVideoSink(GstPad *pad)
         _dispatchSignal([this]() { emit videoSizeChanged(QSize()); });
     }
 
-    // Schedule probe removal + video sink state sync after OMX reconfiguration
-    // window (3s). The video sink stays in NULL state until then, preventing
-    // any GL resource allocation with the pre-reconfiguration texture.
-    if (_postDecoderDropProbeId != 0) {
-        qWarning() << "GstVideoReceiver: Holding video sink in NULL state for 3s OMX reconfiguration window";
-        _worker->dispatch([this]() {
-            QThread::msleep(3000);
-            if (_postDecoderDropProbeId != 0 && _postDecoderDropProbePad && _pipeline) {
-                gst_pad_remove_probe(_postDecoderDropProbePad, _postDecoderDropProbeId);
-                _postDecoderDropProbeId = 0;
-                gst_clear_object(&_postDecoderDropProbePad);
-                qWarning() << "GstVideoReceiver: Drop probe removed after reconfiguration window";
-            }
-            // NOW sync video sink state - GL resources will be created with
-            // post-reconfiguration texture
-            if (_videoSink && _pipeline) {
-                (void) gst_element_sync_state_with_parent(_videoSink);
-                qWarning() << "GstVideoReceiver: Video sink synced to PLAYING after reconfiguration window";
-            }
-        });
-    }
-
     gst_clear_caps(&caps);
     return true;
 }
@@ -1347,7 +1290,6 @@ void GstVideoReceiver::_noteTeeFrame()
 void GstVideoReceiver::_noteVideoSinkFrame()
 {
     _lastVideoFrameTime = QDateTime::currentSecsSinceEpoch();
-    _hasDecodedBefore = true;
     if (!_decoding) {
         _decoding = true;
         qCDebug(GstVideoReceiverLog) << "Decoding started";
@@ -1428,13 +1370,6 @@ void GstVideoReceiver::_shutdownDecodingBranch()
     // The video sink is kept and reused across stop/start cycles, just like in
     // the old 4.0.8 code. This preserves the GL context/textures associated with
     // the Qt widget and prevents black screen issues after HDMI/resolution changes.
-
-    // Remove drop probe before destroying decoder (probe is on decoder's src pad)
-    if (_postDecoderDropProbeId != 0 && _postDecoderDropProbePad) {
-        gst_pad_remove_probe(_postDecoderDropProbePad, _postDecoderDropProbeId);
-        _postDecoderDropProbeId = 0;
-        gst_clear_object(&_postDecoderDropProbePad);
-    }
 
     if (_decoder) {
         GstObject *parent = gst_element_get_parent(_decoder);
@@ -1765,6 +1700,20 @@ GstPadProbeReturn GstVideoReceiver::_keyframeWatch(GstPad *pad, GstPadProbeInfo 
 
     GstVideoReceiver *pThis = static_cast<GstVideoReceiver*>(user_data);
     pThis->_dispatchSignal([pThis]() { emit pThis->recordingStarted(pThis->recordingOutput()); });
+
+    return GST_PAD_PROBE_REMOVE;
+}
+
+GstPadProbeReturn GstVideoReceiver::_decoderKeyframeProbe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data)
+{
+    Q_UNUSED(pad); Q_UNUSED(user_data)
+
+    GstBuffer *buf = gst_pad_probe_info_get_buffer(info);
+    if (GST_BUFFER_FLAG_IS_SET(buf, GST_BUFFER_FLAG_DELTA_UNIT)) {
+        return GST_PAD_PROBE_DROP;
+    }
+
+    qCDebug(GstVideoReceiverLog) << "Got keyframe, start decoding";
 
     return GST_PAD_PROBE_REMOVE;
 }
