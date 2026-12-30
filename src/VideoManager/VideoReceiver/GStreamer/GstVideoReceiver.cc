@@ -1401,34 +1401,8 @@ bool GstVideoReceiver::_unlinkBranch(GstElement *from)
 
 void GstVideoReceiver::_shutdownDecodingBranch()
 {
-    if (_h264parse) {
-        GstObject *parent = gst_element_get_parent(_h264parse);
-        if (parent) {
-            (void) gst_bin_remove(GST_BIN(_pipeline), _h264parse);
-            (void) gst_element_set_state(_h264parse, GST_STATE_NULL);
-            gst_clear_object(&parent);
-        }
-        gst_clear_object(&_h264parse);
-    }
-
-    // Remove drop probe before destroying decoder (probe is on decoder's src pad)
-    if (_postDecoderDropProbeId != 0 && _postDecoderDropProbePad) {
-        gst_pad_remove_probe(_postDecoderDropProbePad, _postDecoderDropProbeId);
-        _postDecoderDropProbeId = 0;
-        gst_clear_object(&_postDecoderDropProbePad);
-    }
-
-    if (_decoder) {
-        GstObject *parent = gst_element_get_parent(_decoder);
-        if (parent) {
-            (void) gst_bin_remove(GST_BIN(_pipeline), _decoder);
-            (void) gst_element_set_state(_decoder, GST_STATE_NULL);
-            gst_clear_object(&parent);
-        }
-
-        gst_clear_object(&_decoder);
-    }
-
+    // Shut down from the sink upwards. Each element can be blocked pushing into the next one while
+    // holding its stream lock, so stopping the upstream element first would wait for it forever.
     if (_videoSinkProbeId != 0) {
         GstPad *sinkpad = gst_element_get_static_pad(_videoSink, "sink");
         if (sinkpad) {
@@ -1454,6 +1428,34 @@ void GstVideoReceiver::_shutdownDecodingBranch()
     // The video sink is kept and reused across stop/start cycles, just like in
     // the old 4.0.8 code. This preserves the GL context/textures associated with
     // the Qt widget and prevents black screen issues after HDMI/resolution changes.
+
+    // Remove drop probe before destroying decoder (probe is on decoder's src pad)
+    if (_postDecoderDropProbeId != 0 && _postDecoderDropProbePad) {
+        gst_pad_remove_probe(_postDecoderDropProbePad, _postDecoderDropProbeId);
+        _postDecoderDropProbeId = 0;
+        gst_clear_object(&_postDecoderDropProbePad);
+    }
+
+    if (_decoder) {
+        GstObject *parent = gst_element_get_parent(_decoder);
+        if (parent) {
+            (void) gst_bin_remove(GST_BIN(_pipeline), _decoder);
+            (void) gst_element_set_state(_decoder, GST_STATE_NULL);
+            gst_clear_object(&parent);
+        }
+
+        gst_clear_object(&_decoder);
+    }
+
+    if (_h264parse) {
+        GstObject *parent = gst_element_get_parent(_h264parse);
+        if (parent) {
+            (void) gst_bin_remove(GST_BIN(_pipeline), _h264parse);
+            (void) gst_element_set_state(_h264parse, GST_STATE_NULL);
+            gst_clear_object(&parent);
+        }
+        gst_clear_object(&_h264parse);
+    }
 
     _removingDecoder = false;
 
