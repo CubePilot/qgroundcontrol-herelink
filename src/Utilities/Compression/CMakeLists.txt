@@ -22,7 +22,7 @@ endif()
 CPMAddPackage(
     NAME zlib
     GITHUB_REPOSITORY madler/zlib
-    GIT_TAG develop
+    GIT_TAG bbc2ccf3d0de267576b524b875c769a724a513b0
     OPTIONS
         "ZLIB_BUILD_TESTING OFF"
         "ZLIB_BUILD_SHARED OFF"
